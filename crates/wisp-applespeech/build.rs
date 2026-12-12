@@ -29,13 +29,24 @@ fn main() {
     };
 
     // Deployment target 11.0 (matches the app) so the binary still runs on older macOS.
+    // The arch MUST follow the Rust target, not the host: on an arm64 runner a cross-build
+    // for x86_64 otherwise links an arm64 static lib and the linker reports every
+    // `wisp_applespeech_*` symbol as undefined for x86_64.
+    let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
+    let swift_target = match target_arch.as_str() {
+        "aarch64" => "arm64-apple-macosx11.0",
+        "x86_64" => "x86_64-apple-macosx11.0",
+        other => panic!(
+            "wisp-applespeech: unsupported target arch '{other}'. Expected x86_64 or aarch64."
+        ),
+    };
     let status = std::process::Command::new("swiftc")
         .args([
             "-emit-library",
             "-static",
             "-O",
             "-target",
-            "arm64-apple-macosx11.0",
+            swift_target,
             "-module-name",
             "WispSpeech",
             "-o",

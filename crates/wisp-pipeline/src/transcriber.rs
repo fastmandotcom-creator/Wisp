@@ -94,8 +94,11 @@ impl Transcriber {
         }
 
         // Live diarization: label every segment of this utterance with its speaker. Best-effort —
-        // a failure leaves the speaker unset rather than dropping the segment.
-        if !segments.is_empty() {
+        // a failure leaves the speaker unset rather than dropping the segment. The microphone is
+        // skipped: it is ONE known person ("You"), so a label would add nothing, and feeding the
+        // mic's voice into the shared clusters would steal a speaker from the meeting audio
+        // (worse without headphones, where the mic hears the same people again).
+        if !segments.is_empty() && self.source_kind != AudioSourceKind::Microphone {
             if let Some(diarizer) = &mut self.diarizer {
                 if let Ok(speaker) = diarizer.identify(&utterance.audio, TARGET_SAMPLE_RATE) {
                     for segment in &mut segments {
@@ -139,9 +142,14 @@ impl Transcriber {
         segment.end += utterance.start;
 
         if status == SegmentStatus::Final {
-            if let Some(diarizer) = &mut self.diarizer {
-                if let Ok(speaker) = diarizer.identify(&utterance.audio, TARGET_SAMPLE_RATE) {
-                    segment.speaker = Some(speaker);
+            // Only FINAL segments are labelled (a partial's speaker can still change), and never
+            // the microphone: that stream is one known person, and its embeddings would pollute
+            // the meeting-audio clusters (see `transcribe`).
+            if kind != AudioSourceKind::Microphone {
+                if let Some(diarizer) = &mut self.diarizer {
+                    if let Ok(speaker) = diarizer.identify(&utterance.audio, TARGET_SAMPLE_RATE) {
+                        segment.speaker = Some(speaker);
+                    }
                 }
             }
 
@@ -401,8 +409,38 @@ mod tests {
         }
 
         let engine = Box::new(MockAsrEngine::new(vec![canned("hi")]));
-        let mut transcriber = Transcriber::new(engine, AudioSourceKind::Microphone)
+        let mut transcriber = Transcriber::new(engine, AudioSourceKind::System)
             .with_diarizer(Box::new(FixedSpeaker(3)));
+
+        let segment = transcriber
+            .transcribe_utterance(
+                0,
+                AudioSourceKind::System,
+                &utterance(0),
+                SegmentStatus::Final,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(segment.speaker, Some(SpeakerId(3)));
+    }
+
+    /// The mic is one known person ("You"): labelling it adds nothing and its embeddings would
+    /// pollute the shared speaker clusters used for the meeting audio.
+    #[test]
+    fn microphone_finals_are_never_diarized() {
+        use wisp_core::diarize::Diarizer;
+        use wisp_core::transcript::SpeakerId;
+
+        struct FixedSpeaker;
+        impl Diarizer for FixedSpeaker {
+            fn identify(&mut self, _audio: &[f32], _sample_rate: u32) -> Result<SpeakerId> {
+                Ok(SpeakerId(3))
+            }
+        }
+
+        let engine = Box::new(MockAsrEngine::new(vec![canned("hi")]));
+        let mut transcriber = Transcriber::new(engine, AudioSourceKind::Microphone)
+            .with_diarizer(Box::new(FixedSpeaker));
 
         let segment = transcriber
             .transcribe_utterance(
@@ -413,7 +451,34 @@ mod tests {
             )
             .unwrap()
             .unwrap();
-        assert_eq!(segment.speaker, Some(SpeakerId(3)));
+        assert!(segment.speaker.is_none());
+    }
+
+    /// Same rule on the multi-segment `transcribe` path, and the contrast with system audio.
+    #[test]
+    fn transcribe_skips_diarization_for_the_microphone_stream_only() {
+        use wisp_core::diarize::Diarizer;
+        use wisp_core::transcript::SpeakerId;
+
+        struct FixedSpeaker;
+        impl Diarizer for FixedSpeaker {
+            fn identify(&mut self, _audio: &[f32], _sample_rate: u32) -> Result<SpeakerId> {
+                Ok(SpeakerId(5))
+            }
+        }
+
+        let engine = Box::new(MockAsrEngine::new(vec![canned("hi"), canned("hi")]));
+        let mut mic = Transcriber::new(engine, AudioSourceKind::Microphone)
+            .with_diarizer(Box::new(FixedSpeaker));
+        assert!(mic.transcribe(&utterance(0)).unwrap()[0].speaker.is_none());
+
+        let engine = Box::new(MockAsrEngine::new(vec![canned("hi")]));
+        let mut system =
+            Transcriber::new(engine, AudioSourceKind::System).with_diarizer(Box::new(FixedSpeaker));
+        assert_eq!(
+            system.transcribe(&utterance(0)).unwrap()[0].speaker,
+            Some(SpeakerId(5))
+        );
     }
 
     #[test]

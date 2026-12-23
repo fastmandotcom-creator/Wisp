@@ -403,13 +403,15 @@ fn run_streaming(
         let aux = result.aux.filter(|a| !a.is_empty());
         let emitted = !result.text.is_empty() || aux.is_some();
         if emitted {
-            let mut segment = TranscriptSegment::new(
-                id,
-                &result.text,
-                start..(frame.timestamp + frame.duration()),
-                kind,
-            )
-            .with_aux_text(aux);
+            // A native streaming engine knows the recognized speech's true extent; the fed-audio
+            // cursor is padded past it by the endpoint latency (the next utterance starts where the
+            // previous one ended). Prefer the engine's span so segment times are honest.
+            let (from, to) = match engine.last_result_span() {
+                Some((from, to)) => (from, to.max(from)),
+                None => (start, frame.timestamp + frame.duration()),
+            };
+            let mut segment =
+                TranscriptSegment::new(id, &result.text, from..to, kind).with_aux_text(aux);
             segment.status = if result.is_endpoint {
                 SegmentStatus::Final
             } else {
@@ -1026,6 +1028,81 @@ mod tests {
                 (0, "good morning".to_owned(), SegmentStatus::Final),
             ],
             "the open utterance's last partial is re-emitted as a Final (same id) when the stream ends"
+        );
+    }
+
+    #[test]
+    fn spawn_streaming_stamps_segments_with_the_engine_speech_span_when_known() {
+        use std::collections::VecDeque;
+        use wisp_core::engine::{StreamingAsrEngine, StreamingResult};
+
+        // A native streaming engine that knows the recognized speech's true extent (like Apple
+        // Speech): the fed-audio cursor is padded by endpoint latency, so the emitted segment must
+        // carry the engine's span. A result without a span keeps the frame-derived one.
+        struct Spanning {
+            results: VecDeque<StreamingResult>,
+            spans: VecDeque<Option<(Duration, Duration)>>,
+            last: Option<(Duration, Duration)>,
+        }
+        impl StreamingAsrEngine for Spanning {
+            fn accept_waveform(&mut self, _rate: u32, _samples: &[f32]) -> StreamingResult {
+                self.last = self.spans.pop_front().flatten();
+                self.results.pop_front().unwrap_or_default()
+            }
+            fn last_result_span(&self) -> Option<(Duration, Duration)> {
+                self.last
+            }
+            fn reset(&mut self) {}
+        }
+
+        let frames = vec![frame(0.5, 0), frame(0.5, 100), frame(0.5, 200)];
+        let source: Box<dyn AudioSource> = Box::new(MockAudioSource::new(frames));
+        let engine = Spanning {
+            results: VecDeque::from(vec![
+                StreamingResult::new("first", false),
+                StreamingResult::new("first.", true),
+                StreamingResult::new("second", false),
+            ]),
+            spans: VecDeque::from(vec![
+                Some((Duration::from_millis(100), Duration::from_millis(500))),
+                Some((Duration::from_millis(100), Duration::from_millis(800))),
+                None,
+            ]),
+            last: None,
+        };
+
+        let (tx, rx) = mpsc::channel();
+        let sink: EventSink = Box::new(move |event| {
+            let _ = tx.send(event);
+        });
+        let session = Session::spawn_streaming(
+            Box::new(engine),
+            source,
+            sink,
+            None,
+            AudioSourceKind::System,
+        );
+        session.join().unwrap();
+
+        let segs: Vec<(String, u64, u64)> = rx
+            .try_iter()
+            .map(|e| match e {
+                TranscriptEvent::Segment(s) => {
+                    (s.text, s.start.as_millis() as u64, s.end.as_millis() as u64)
+                }
+                _ => panic!("unexpected event"),
+            })
+            .collect();
+        assert_eq!(
+            segs,
+            vec![
+                ("first".to_owned(), 100, 500),
+                ("first.".to_owned(), 100, 800),
+                // No span → the frame cursor (third frame: 200..300 ms), then its end-of-stream final.
+                ("second".to_owned(), 200, 300),
+                ("second".to_owned(), 200, 300),
+            ],
+            "the engine's honest speech span wins over the fed-audio cursor"
         );
     }
 

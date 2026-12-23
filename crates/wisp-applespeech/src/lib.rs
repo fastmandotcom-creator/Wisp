@@ -49,6 +49,40 @@ pub fn locale_for_language(language: &str) -> String {
     mapped.to_owned()
 }
 
+/// One recognizer result: its text plus the true extent of the recognized speech, in milliseconds
+/// from the start of the fed stream.
+///
+/// Apple's `result.range` is a cursor over the fed audio: the next utterance begins where the
+/// previous one ended, and the end is padded by the endpoint latency. The attributed text carries
+/// a per-word `audioTimeRange`, and the last word's end is the honest speech end (measured: real
+/// pauses of 0.5/0.85/1.8 s surfaced as range gaps of 0.06/0.0/0.0 s, so the *start* is still the
+/// utterance cursor and turns stay underivable from gaps). Stamping the segment with the word end
+/// keeps the transcript clock honest even when the engine's endpointing lags.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+struct TimedText {
+    text: String,
+    t0_ms: u64,
+    t1_ms: u64,
+}
+
+impl TimedText {
+    /// Trims the text, clamps the span to an ordered non-negative range, and drops a result that
+    /// carries no word at all (Apple emits punctuation-only hypotheses on noise, e.g. `"."` for
+    /// 20 s of audio) so it can never become a caption row or a ghost partial.
+    fn new(text: String, t0_ms: u64, t1_ms: u64) -> Option<Self> {
+        let text = text.trim().to_owned();
+        if !text.chars().any(char::is_alphanumeric) {
+            return None;
+        }
+        Some(Self {
+            text,
+            t0_ms,
+            t1_ms: t1_ms.max(t0_ms),
+        })
+    }
+}
+
 /// What to surface from the recogniser this poll. A finalised utterance takes priority; otherwise a
 /// *changed* volatile partial; otherwise nothing — so an unchanged partial isn't re-emitted every frame.
 // Used by the `mac` engine and the cross-platform `pure_tests`; off macOS the engine is absent, so the
@@ -56,8 +90,8 @@ pub fn locale_for_language(language: &str) -> String {
 #[derive(Debug, PartialEq, Eq)]
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 enum Emission {
-    Final(String),
-    Partial(String),
+    Final(TimedText),
+    Partial(TimedText),
     Idle,
 }
 
@@ -66,21 +100,22 @@ enum Emission {
 /// idle. Emitting a final clears `last_partial`, so the next utterance's first partial always surfaces.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn select_emission(
-    finals: &mut VecDeque<String>,
-    volatile: &str,
+    finals: &mut VecDeque<TimedText>,
+    volatile: &mut Option<TimedText>,
     last_partial: &mut String,
 ) -> Emission {
-    if let Some(text) = finals.pop_front() {
+    if let Some(item) = finals.pop_front() {
         last_partial.clear();
-        return Emission::Final(text);
+        return Emission::Final(item);
     }
 
-    if volatile.is_empty() || volatile == last_partial {
-        return Emission::Idle;
+    match volatile {
+        Some(item) if item.text != *last_partial => {
+            *last_partial = item.text.clone();
+            Emission::Partial(item.clone())
+        }
+        _ => Emission::Idle,
     }
-
-    *last_partial = volatile.to_owned();
-    Emission::Partial(volatile.to_owned())
 }
 
 #[cfg(test)]
@@ -102,13 +137,19 @@ mod pure_tests {
         assert_eq!(locale_for_language(" YUE "), "zh-HK");
     }
 
+    /// A result with the given text and span, built through the same filter production uses.
+    fn timed(text: &str, t0_ms: u64, t1_ms: u64) -> TimedText {
+        TimedText::new(text.to_owned(), t0_ms, t1_ms).expect("meaningful text")
+    }
+
     #[test]
     fn a_final_takes_priority_and_clears_the_partial_dedup() {
-        let mut finals = VecDeque::from(["hello world".to_owned()]);
+        let mut finals = VecDeque::from([timed("hello world", 0, 900)]);
+        let mut volatile = Some(timed("hello", 0, 400));
         let mut last = "hello".to_owned();
         assert_eq!(
-            select_emission(&mut finals, "hello", &mut last),
-            Emission::Final("hello world".to_owned())
+            select_emission(&mut finals, &mut volatile, &mut last),
+            Emission::Final(timed("hello world", 0, 900))
         );
         assert!(last.is_empty(), "emitting a final resets the de-dup");
     }
@@ -118,27 +159,52 @@ mod pure_tests {
         let mut finals = VecDeque::new();
         let mut last = String::new();
 
+        let mut first = Some(timed("how are", 100, 500));
         assert_eq!(
-            select_emission(&mut finals, "how are", &mut last),
-            Emission::Partial("how are".to_owned())
+            select_emission(&mut finals, &mut first, &mut last),
+            Emission::Partial(timed("how are", 100, 500))
         );
         // Same volatile again → no re-emit (de-duped).
         assert_eq!(
-            select_emission(&mut finals, "how are", &mut last),
+            select_emission(&mut finals, &mut first, &mut last),
             Emission::Idle
         );
         // Grown volatile → emits again.
+        let mut grown = Some(timed("how are you", 100, 800));
         assert_eq!(
-            select_emission(&mut finals, "how are you", &mut last),
-            Emission::Partial("how are you".to_owned())
+            select_emission(&mut finals, &mut grown, &mut last),
+            Emission::Partial(timed("how are you", 100, 800))
         );
     }
 
     #[test]
     fn an_empty_volatile_is_idle() {
         let mut finals = VecDeque::new();
+        let mut volatile = None;
         let mut last = String::new();
-        assert_eq!(select_emission(&mut finals, "", &mut last), Emission::Idle);
+        assert_eq!(
+            select_emission(&mut finals, &mut volatile, &mut last),
+            Emission::Idle
+        );
+    }
+
+    #[test]
+    fn punctuation_only_and_empty_results_are_dropped() {
+        // Live evidence: Apple emitted a volatile "." spanning 20 s of audio. It is not a caption.
+        assert_eq!(TimedText::new(".".to_owned(), 66, 20_423), None);
+        assert_eq!(TimedText::new("  ".to_owned(), 0, 0), None);
+        assert_eq!(TimedText::new("…".to_owned(), 0, 0), None);
+    }
+
+    #[test]
+    fn a_span_is_trimmed_and_ordered() {
+        let item = TimedText::new("  Hello  ".to_owned(), 200, 100).expect("meaningful");
+        assert_eq!(item.text, "Hello");
+        assert_eq!(
+            (item.t0_ms, item.t1_ms),
+            (200, 200),
+            "end never precedes start"
+        );
     }
 }
 
@@ -162,11 +228,12 @@ mod mac {
     use std::collections::VecDeque;
     use std::ffi::{c_char, c_void, CStr, CString};
     use std::sync::mpsc::{channel, Receiver, Sender};
+    use std::time::Duration;
 
     use wisp_core::engine::{StreamingAsrEngine, StreamingResult};
     use wisp_core::error::{Result, WispError};
 
-    use super::{select_emission, Emission};
+    use super::{select_emission, Emission, TimedText};
 
     /// The mono rate fed to the shim; the Swift side resamples it to the analyzer's native format.
     const INPUT_RATE: u32 = 16_000;
@@ -176,7 +243,7 @@ mod mac {
         fn wisp_applespeech_start(
             locale: *const c_char,
             ctx: *mut c_void,
-            callback: extern "C" fn(*mut c_void, *const c_char, bool),
+            callback: extern "C" fn(*mut c_void, *const c_char, bool, f64, f64),
         ) -> *mut c_void;
         fn wisp_applespeech_feed(handle: *mut c_void, samples: *const f32, count: usize, rate: f64);
         fn wisp_applespeech_stop(handle: *mut c_void);
@@ -187,9 +254,16 @@ mod mac {
         unsafe { wisp_applespeech_available() }
     }
 
-    /// The C callback the Swift shim invokes for each (partial/final) result. `ctx` is a leaked
+    /// The C callback the Swift shim invokes for each (partial/final) result. `start_secs`/`end_secs`
+    /// are the recognized speech's true extent on the fed stream's timeline. `ctx` is a leaked
     /// `Sender<Event>` — see [`AppleSpeechEngine::new`] for why it is intentionally never freed.
-    extern "C" fn on_result(ctx: *mut c_void, text: *const c_char, is_final: bool) {
+    extern "C" fn on_result(
+        ctx: *mut c_void,
+        text: *const c_char,
+        is_final: bool,
+        start_secs: f64,
+        end_secs: f64,
+    ) {
         if ctx.is_null() || text.is_null() {
             return;
         }
@@ -197,12 +271,27 @@ mod mac {
         let text = unsafe { CStr::from_ptr(text) }
             .to_string_lossy()
             .into_owned();
-        let _ = tx.send(Event { text, is_final });
+        let to_ms = |secs: f64| -> u64 {
+            if secs.is_finite() {
+                (secs.max(0.0) * 1000.0).round() as u64
+            } else {
+                0
+            }
+        };
+        let _ = tx.send(Event {
+            text,
+            is_final,
+            t0_ms: to_ms(start_secs),
+            t1_ms: to_ms(end_secs),
+        });
     }
 
     struct Event {
         text: String,
         is_final: bool,
+        /// Recognized speech's true start/end, ms from the fed stream's start.
+        t0_ms: u64,
+        t1_ms: u64,
     }
 
     /// A live [`StreamingAsrEngine`] backed by the Apple recogniser. Results arrive asynchronously on the
@@ -213,11 +302,13 @@ mod mac {
         handle: *mut c_void,
         events: Receiver<Event>,
         /// Final segments waiting to be surfaced one-per-call as endpoints.
-        finals: VecDeque<String>,
+        finals: VecDeque<TimedText>,
         /// The current in-progress (volatile) hypothesis.
-        volatile: String,
+        volatile: Option<TimedText>,
         /// The partial text last emitted, so an unchanged volatile isn't re-sent every frame.
         last_partial: String,
+        /// True speech span of the result `accept_waveform` returned last, for the pipeline.
+        last_span: Option<(Duration, Duration)>,
     }
 
     // The handle is a heap session owned solely by this engine; the `Receiver` is `Send`. The shim only
@@ -252,22 +343,24 @@ mod mac {
                 handle,
                 events,
                 finals: VecDeque::new(),
-                volatile: String::new(),
+                volatile: None,
                 last_partial: String::new(),
+                last_span: None,
             })
         }
 
-        /// Drains every result the shim has delivered into `finals` / `volatile`.
+        /// Drains every result the shim has delivered into `finals` / `volatile`. A result with no
+        /// word (punctuation-only, empty) is dropped by [`TimedText::new`].
         fn drain(&mut self) {
             while let Ok(event) = self.events.try_recv() {
+                let timed = TimedText::new(event.text, event.t0_ms, event.t1_ms);
                 if event.is_final {
-                    let text = event.text.trim().to_owned();
-                    if !text.is_empty() {
-                        self.finals.push_back(text);
+                    if let Some(item) = timed {
+                        self.finals.push_back(item);
                     }
-                    self.volatile.clear();
+                    self.volatile = None;
                 } else {
-                    self.volatile = event.text;
+                    self.volatile = timed;
                 }
             }
         }
@@ -288,11 +381,26 @@ mod mac {
 
             self.drain();
 
-            match select_emission(&mut self.finals, &self.volatile, &mut self.last_partial) {
-                Emission::Final(text) => StreamingResult::new(text, true),
-                Emission::Partial(text) => StreamingResult::new(text, false),
-                Emission::Idle => StreamingResult::new(String::new(), false),
-            }
+            let emission =
+                select_emission(&mut self.finals, &mut self.volatile, &mut self.last_partial);
+            let (result, span) = match emission {
+                Emission::Final(item) => (
+                    StreamingResult::new(item.text, true),
+                    Some((item.t0_ms, item.t1_ms)),
+                ),
+                Emission::Partial(item) => (
+                    StreamingResult::new(item.text, false),
+                    Some((item.t0_ms, item.t1_ms)),
+                ),
+                Emission::Idle => (StreamingResult::new(String::new(), false), None),
+            };
+            self.last_span =
+                span.map(|(t0, t1)| (Duration::from_millis(t0), Duration::from_millis(t1)));
+            result
+        }
+
+        fn last_result_span(&self) -> Option<(Duration, Duration)> {
+            self.last_span
         }
 
         fn input_sample_rate(&self) -> u32 {
@@ -301,8 +409,9 @@ mod mac {
 
         fn reset(&mut self) {
             self.finals.clear();
-            self.volatile.clear();
+            self.volatile = None;
             self.last_partial.clear();
+            self.last_span = None;
         }
     }
 

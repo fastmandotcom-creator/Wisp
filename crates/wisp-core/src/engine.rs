@@ -1,5 +1,7 @@
 //! The [`AsrEngine`] trait and its result types.
 
+use std::time::Duration;
+
 use crate::error::Result;
 use crate::transcript::TranscriptSegment;
 
@@ -167,6 +169,15 @@ pub trait StreamingAsrEngine: Send {
     /// the updated hypothesis, with `is_endpoint` set when an utterance boundary was reached (the
     /// engine then resets for the next utterance).
     fn accept_waveform(&mut self, sample_rate: u32, samples: &[f32]) -> StreamingResult;
+
+    /// The speech span of the result the last [`accept_waveform`](Self::accept_waveform) returned,
+    /// when the engine's recognizer knows it (a native streaming model reports its own word times).
+    /// `Some((start, end))` is the recognized speech's true extent, so the pipeline can stamp the
+    /// segment honestly instead of using the fed-audio cursor (which is padded past the speech end
+    /// by the engine's endpoint latency). `None` keeps the pipeline's frame-derived span.
+    fn last_result_span(&self) -> Option<(Duration, Duration)> {
+        None
+    }
 
     /// The mono sample rate this engine wants its audio at. The default is 16 kHz — the on-device ASR
     /// rate; the pipeline resamples each frame to this before calling

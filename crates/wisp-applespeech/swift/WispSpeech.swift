@@ -21,7 +21,8 @@ public func wisp_applespeech_available() -> Bool {
 
 @available(macOS 26.0, *)
 final class WispSpeechSession {
-    private let callback: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, Bool) -> Void
+    /// `(ctx, text, isFinal, speechStartSeconds, speechEndSeconds)`.
+    private let callback: @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, Bool, Double, Double) -> Void
     private let ctx: UnsafeMutableRawPointer?
 
     private let transcriber: SpeechTranscriber
@@ -37,7 +38,7 @@ final class WispSpeechSession {
 
     init(locale: String,
          ctx: UnsafeMutableRawPointer?,
-         callback: @escaping @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, Bool) -> Void) {
+         callback: @escaping @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, Bool, Double, Double) -> Void) {
         self.ctx = ctx
         self.callback = callback
         // `.volatileResults` streams partial hypotheses as you speak; `.fastResults` biases the
@@ -68,13 +69,39 @@ final class WispSpeechSession {
                 try await self.analyzer.start(inputSequence: self.inputStream)
                 for try await result in self.transcriber.results {
                     let text = String(result.text.characters)
-                    text.withCString { cstr in self.callback(self.ctx, cstr, result.isFinal) }
+                    let span = Self.speechSpan(of: result)
+                    text.withCString { cstr in
+                        self.callback(self.ctx, cstr, result.isFinal, span.start, span.end)
+                    }
                 }
             } catch {
                 FileHandle.standardError.write(
                     Data("wisp-applespeech: analyzer session failed: \(error)\n".utf8))
             }
         }
+    }
+
+    /// Honest speech bounds for one recognizer result, in seconds on the analyzer's audio timeline.
+    ///
+    /// `result.range` is a cursor over the fed audio — the next utterance starts where the previous
+    /// one ended and the end is padded by the endpoint latency. Each run of the attributed text
+    /// carries its own `audioTimeRange`, so the first recognized word's start and the last one's end
+    /// are the true extent; fall back to `result.range` only when no run has a time range.
+    static func speechSpan(of result: SpeechTranscriber.Result) -> (start: Double, end: Double) {
+        var first: Double?
+        var last: Double?
+        for run in result.text.runs {
+            guard let range = run.audioTimeRange else { continue }
+            let start = CMTimeGetSeconds(range.start)
+            let end = CMTimeGetSeconds(range.end)
+            if start.isFinite, first == nil { first = start }
+            if end.isFinite { last = end }
+        }
+        let fallbackStart = CMTimeGetSeconds(result.range.start)
+        let fallbackEnd = CMTimeGetSeconds(result.range.end)
+        let start = first ?? (fallbackStart.isFinite ? fallbackStart : 0)
+        let end = last ?? (fallbackEnd.isFinite ? fallbackEnd : 0)
+        return (max(0, start), max(0, end))
     }
 
     private func setFormat(_ format: AVAudioFormat?) {
@@ -148,7 +175,7 @@ final class WispSpeechSession {
 public func wisp_applespeech_start(
     _ locale: UnsafePointer<CChar>?,
     _ ctx: UnsafeMutableRawPointer?,
-    _ callback: @escaping @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, Bool) -> Void
+    _ callback: @escaping @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<CChar>?, Bool, Double, Double) -> Void
 ) -> UnsafeMutableRawPointer? {
     guard #available(macOS 26.0, *) else { return nil }
     let requested = locale.map { String(cString: $0) } ?? "en-US"

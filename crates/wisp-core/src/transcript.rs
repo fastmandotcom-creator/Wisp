@@ -15,8 +15,6 @@ pub enum AudioSourceKind {
     System,
     /// Audio decoded from a file.
     File,
-    /// Audio pushed from the DuoSub companion app on a phone.
-    Phone,
 }
 
 /// Opaque identifier for a distinct speaker within a session.
